@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/fr/local/nuke_chat_gtk">
+    <file>icon.png</file>
+    <file>icon_128.png</file>
+    <file>icon_64.png</file>
+    <file alias="index.html">nuke.chat/index.html</file>
+    <file alias="style.css">nuke.chat/style.css</file>
+    <file alias="app.js">nuke.chat/app.js</file>
+  </gresource>
+</gresources>

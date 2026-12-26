@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Nuke.Chat Server (Qt)
+Comment=Serveur Web LAN HTTPS — Nuke.Chat
+Exec=__APP_DIR__/nuke_chat_qt
+Path=__APP_DIR__
+Icon=__APP_DIR__/icon.png
+Terminal=false
+Categories=Network;Chat;
+StartupNotify=true
