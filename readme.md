@@ -72,4 +72,4 @@ Vous pouvez surcharger les ports HTTPS et HTTP par défaut en ligne de commande 
 
 ## 👤 Auteur
 
-**Nuke.Chat v1.0** par **Cyb9617**
+**Nuke.Chat v1.0** par **Crius**
