@@ -156,6 +156,10 @@ static std::string detect_lan_ip() {
 
 
 #include <QApplication>
+#include <QClipboard>
+#include <QCursor>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -696,7 +700,7 @@ static void serve_redirect(int fd) {
     host = host.substr(0, host.find(':'));
     if (!safe_host(host)) host = g_app.lan_ip;
     const std::string r = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + ":" + std::to_string(g_app.https_port)
-                        + "/tchatservice/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        + "/nuke.chat/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     send(fd, r.data(), r.size(), MSG_NOSIGNAL);
 }
 
@@ -851,9 +855,9 @@ static bool start_server() {
     }
 
     log_console("Redirection HTTP :" + std::to_string(g_app.http_port) + " -> HTTPS :" + std::to_string(g_app.https_port) + " active");
-    log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/tchatservice/");
+    log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/nuke.chat/");
     if (lan_fd >= 0) {
-        log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/tchatservice/");
+        log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
     }
     return true;
 }
@@ -1017,11 +1021,23 @@ int main(int argc, char *argv[]) {
     topBar->addWidget(statusLabel);
 
     g_app.lan_ip = detect_lan_ip();
-    QString lanUrl = QString::fromStdString("https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/tchatservice/");
-    auto *urlLabel = new QLabel(lanUrl, central);
-    urlLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    urlLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    topBar->addWidget(urlLabel, 1);
+    QString lanUrl = QString::fromStdString("https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
+    auto *urlBtn = new QPushButton(lanUrl, central);
+    urlBtn->setFlat(true);
+    urlBtn->setCursor(Qt::PointingHandCursor);
+    urlBtn->setToolTip("Cliquer pour copier l'URL dans le presse-papiers et l'ouvrir dans le navigateur");
+    urlBtn->setStyleSheet(
+        "QPushButton { color: #3b82f6; text-decoration: underline; border: none; background: transparent; text-align: right; padding: 4px; }"
+        "QPushButton:hover { color: #60a5fa; }"
+    );
+    QObject::connect(urlBtn, &QPushButton::clicked, [lanUrl]() {
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            cb->setText(lanUrl);
+        }
+        log_console("[URL] Copiée dans le presse-papiers et ouverte : " + lanUrl.toStdString());
+        QDesktopServices::openUrl(QUrl(lanUrl));
+    });
+    topBar->addWidget(urlBtn, 1, Qt::AlignRight | Qt::AlignVCenter);
 
     root->addLayout(topBar);
 

@@ -693,7 +693,7 @@ static void serve_redirect(int fd) {
     host = host.substr(0, host.find(':'));
     if (!safe_host(host)) host = g_app.lan_ip;
     const std::string r = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + ":" + std::to_string(g_app.https_port)
-                        + "/tchatservice/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        + "/nuke.chat/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     send(fd, r.data(), r.size(), MSG_NOSIGNAL);
 }
 
@@ -848,9 +848,9 @@ static bool start_server() {
     }
 
     log_console("Redirection HTTP :" + std::to_string(g_app.http_port) + " -> HTTPS :" + std::to_string(g_app.https_port) + " active");
-    log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/tchatservice/");
+    log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/nuke.chat/");
     if (lan_fd >= 0) {
-        log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/tchatservice/");
+        log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
     }
     return true;
 }
@@ -1018,11 +1018,30 @@ static void on_activate(GtkApplication *app, gpointer) {
                          "<span foreground=\"#cf222e\" weight=\"bold\">● Serveur hors ligne</span>");
 
     g_app.lan_ip = detect_lan_ip();
-    std::string lan_url = "https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/tchatservice/";
-    g_gtk_url_label = gtk_label_new(lan_url.c_str());
-    gtk_label_set_selectable(GTK_LABEL(g_gtk_url_label), TRUE);
+    std::string lan_url = "https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/";
+    g_gtk_url_label = gtk_button_new_with_label(lan_url.c_str());
+    gtk_button_set_has_frame(GTK_BUTTON(g_gtk_url_label), FALSE);
+    gtk_widget_set_cursor_from_name(g_gtk_url_label, "pointer");
+    gtk_widget_set_tooltip_text(g_gtk_url_label, "Cliquer pour copier l'URL dans le presse-papiers et l'ouvrir dans le navigateur");
     gtk_widget_set_hexpand(g_gtk_url_label, TRUE);
     gtk_widget_set_halign(g_gtk_url_label, GTK_ALIGN_END);
+    if (GtkWidget *child = gtk_button_get_child(GTK_BUTTON(g_gtk_url_label)); GTK_IS_LABEL(child)) {
+        std::string markup = "<span foreground=\"#3b82f6\" underline=\"single\">" + lan_url + "</span>";
+        gtk_label_set_markup(GTK_LABEL(child), markup.c_str());
+    }
+    g_signal_connect(g_gtk_url_label, "clicked", G_CALLBACK(+[](GtkButton *btn, gpointer) {
+        const char *url = gtk_button_get_label(btn);
+        if (!url || !*url) return;
+        if (GdkDisplay *display = gdk_display_get_default()) {
+            if (GdkClipboard *cb = gdk_display_get_clipboard(display)) {
+                gdk_clipboard_set_text(cb, url);
+            }
+        }
+        log_console(std::string("[URL] Copiée dans le presse-papiers et ouverte : ") + url);
+        GtkUriLauncher *launcher = gtk_uri_launcher_new(url);
+        gtk_uri_launcher_launch(launcher, GTK_WINDOW(g_gtk_window), nullptr, nullptr, nullptr);
+        g_object_unref(launcher);
+    }), nullptr);
 
     gtk_box_append(GTK_BOX(top_bar), g_gtk_toggle_btn);
     gtk_box_append(GTK_BOX(top_bar), g_gtk_status_label);
