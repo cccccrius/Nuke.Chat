@@ -3,10 +3,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <openssl/err.h>
-#include <openssl/evp.h>
-#include <openssl/sha.h>
-#include <openssl/ssl.h>
+#include "ssl_dyn.h"
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -787,6 +784,10 @@ static bool start_server() {
         return false;
     }
 
+    if (!dyn_ssl().init()) {
+        log_console("[ERREUR TLS] Bibliothèque OpenSSL (libssl.so.4 / libssl.so.3) introuvable sur le système.");
+        return false;
+    }
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) {
         log_console("[ERREUR TLS] Impossible d'initialiser SSL_CTX.");

@@ -9,7 +9,7 @@ REQUIRED_PKGS=(
     build-essential cmake pkg-config
     libgtk-4-dev libglib2.0-dev-bin libjson-glib-dev
     qt6-base-dev
-    libssl-dev openssl binutils
+    openssl binutils
 )
 MISSING_PKGS=()
 for pkg in "${REQUIRED_PKGS[@]}"; do

@@ -8,7 +8,6 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 # --- Cible 1 : Binaire GTK4 (nuke_chat_gtk) ---
@@ -40,14 +39,14 @@ add_custom_command(
 
 add_executable(nuke_chat_gtk
     main_gtk.cpp
+    ssl_dyn.h
     "${GRESOURCE_C}"
 )
 
 target_link_libraries(nuke_chat_gtk PRIVATE
     PkgConfig::GTK4
     PkgConfig::JSON_GLIB
-    OpenSSL::SSL
-    OpenSSL::Crypto
+    ${CMAKE_DL_LIBS}
     Threads::Threads
 )
 
@@ -55,13 +54,13 @@ target_link_libraries(nuke_chat_gtk PRIVATE
 set(CMAKE_AUTORCC ON)
 add_executable(nuke_chat_qt
     main_qt.cpp
+    ssl_dyn.h
     resources.qrc
 )
 
 target_link_libraries(nuke_chat_qt PRIVATE
     Qt6::Widgets
     PkgConfig::JSON_GLIB
-    OpenSSL::SSL
-    OpenSSL::Crypto
+    ${CMAKE_DL_LIBS}
     Threads::Threads
 )
