@@ -43,11 +43,11 @@ add_executable(nuke_chat_gtk
     "${GRESOURCE_C}"
 )
 
+target_include_directories(nuke_chat_gtk PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(nuke_chat_gtk PRIVATE
     PkgConfig::GTK4
     PkgConfig::JSON_GLIB
-    OpenSSL::SSL
-    OpenSSL::Crypto
+    ${CMAKE_DL_LIBS}
     Threads::Threads
 )
 
@@ -58,10 +58,10 @@ add_executable(nuke_chat_qt
     resources.qrc
 )
 
+target_include_directories(nuke_chat_qt PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(nuke_chat_qt PRIVATE
     Qt6::Widgets
     PkgConfig::JSON_GLIB
-    OpenSSL::SSL
-    OpenSSL::Crypto
+    ${CMAKE_DL_LIBS}
     Threads::Threads
 )

@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
+#include "openssl_dyn.hpp"
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -717,7 +718,7 @@ static void accept_loop(int listen_fd, bool tls) {
                 if (tls) {
                     int un = 1;
                     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &un, sizeof(un));
-                    std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), SSL_free);
+                    std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), [](SSL *p) { if (p) SSL_free(p); });
                     if (ssl && SSL_set_fd(ssl.get(), fd) == 1) {
                         Conn c{fd, ssl.get()};
                         serve_https(c);
@@ -773,6 +774,12 @@ static int create_bound_listener(const char *ip_str, int port) {
 
 static bool start_server() {
     if (g_app.running.load()) return true;
+
+    std::string ssl_err;
+    if (!init_openssl_dyn(ssl_err)) {
+        log_console("[ERREUR TLS] " + ssl_err);
+        return false;
+    }
 
     g_app.lan_ip = detect_lan_ip();
     if (!ensure_self_signed_cert()) {
