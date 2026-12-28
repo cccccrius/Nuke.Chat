@@ -72,4 +72,4 @@ You can override the default HTTPS and HTTP ports via command-line arguments:
 
 ## 👤 Author
 
-**Nuke.Chat v1.0** by **Cyb9617**
+**Nuke.Chat v1.0** by **Crius**
