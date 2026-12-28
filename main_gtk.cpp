@@ -4,7 +4,10 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include "ssl_dyn.h"
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <openssl/ssl.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -18,6 +21,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -68,11 +72,11 @@ struct RoomInfo {
 struct ServerApp {
     std::string base_dir, web_root, cert_file, key_file;
     std::string lan_ip = "127.0.0.1";
-    int https_port = 8443;
+    int http_port = 8080, https_port = 8443;
     std::atomic<bool> running{false};
-    int https_fd_lan = -1, https_fd_lo = -1;
+    int http_fd = -1, https_fd_lan = -1, https_fd_lo = -1;
     SSL_CTX *ssl_ctx = nullptr;
-    std::thread https_lan_thread, https_lo_thread;
+    std::thread http_thread, https_lan_thread, https_lo_thread;
     std::mutex state_mtx;
     std::map<std::string, Client> clients;
     std::map<std::string, RoomInfo> rooms;
@@ -150,7 +154,6 @@ static std::string detect_lan_ip() {
     return ip;
 }
 
-
 struct LogMsg {
     std::string text;
 };
@@ -180,55 +183,30 @@ static void log_console(const std::string &text) {
     g_idle_add(idle_append_console, new LogMsg{text});
 }
 
-// --- Certificat autosigné, hors du dossier web, sans passer par un shell ---
-static void remove_dir_recursive(const std::string &path) {
-    if (GDir *dir = g_dir_open(path.c_str(), 0, nullptr)) {
-        const gchar *entry = nullptr;
-        while ((entry = g_dir_read_name(dir)) != nullptr) {
-            std::string child = path + "/" + entry;
-            if (g_file_test(child.c_str(), G_FILE_TEST_IS_DIR)) {
-                remove_dir_recursive(child);
-            } else {
-                unlink(child.c_str());
-            }
-        }
-        g_dir_close(dir);
-    }
-    rmdir(path.c_str());
-}
-
+// --- Écrase le dossier nuke.chat et extrait la dernière version embarquée ---
 static void ensure_portable_web_files() {
-    remove_dir_recursive(g_app.web_root);
+    std::error_code ec;
+    std::filesystem::remove_all(g_app.web_root, ec);
     g_mkdir_with_parents(g_app.web_root.c_str(), 0755);
-
-    struct Asset { const char *res; const char *fallback; const char *name; };
+    struct Asset { const char *res; const char *name; };
     const Asset assets[] = {
-        {"/fr/local/nuke_chat_gtk/nuke.chat/index.html", "/fr/local/nuke_chat_gtk/index.html", "index.html"},
-        {"/fr/local/nuke_chat_gtk/nuke.chat/style.css",  "/fr/local/nuke_chat_gtk/style.css",  "style.css"},
-        {"/fr/local/nuke_chat_gtk/nuke.chat/app.js",     "/fr/local/nuke_chat_gtk/app.js",     "app.js"}
+        {"/fr/local/nuke_chat_gtk/index.html", "index.html"},
+        {"/fr/local/nuke_chat_gtk/style.css",  "style.css"},
+        {"/fr/local/nuke_chat_gtk/app.js",     "app.js"}
     };
-
     for (const auto &a : assets) {
         const std::string dst = g_app.web_root + "/" + a.name;
         GBytes *bytes = g_resources_lookup_data(a.res, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
-        if (!bytes) {
-            bytes = g_resources_lookup_data(a.fallback, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
-        }
-        if (!bytes) {
-            g_warning("Ressource web introuvable : %s", a.res);
-            continue;
-        }
+        if (!bytes) continue;
         gsize len = 0;
         const void *data = g_bytes_get_data(bytes, &len);
         g_file_set_contents(dst.c_str(), static_cast<const char *>(data), static_cast<gssize>(len), nullptr);
-        chmod(dst.c_str(), 0644);
         g_bytes_unref(bytes);
     }
 }
 
 static bool ensure_self_signed_cert() {
     ensure_portable_web_files();
-    // les anciennes clés du dossier web ont pu être téléchargées : on les détruit
     for (const char *f : {"/cert.pem", "/key.pem"}) unlink((g_app.web_root + f).c_str());
     const std::string dir = g_app.base_dir + "/certs";
     g_mkdir_with_parents(dir.c_str(), 0700);
@@ -286,7 +264,7 @@ struct Conn {
 static void enqueue(const Client &c, const std::shared_ptr<Payload> &p) {
     {
         std::lock_guard<std::mutex> lk(c->q_mtx);
-        if (c->queued + p->data.size() > MAX_QUEUE) c->dead = true;  // client trop lent
+        if (c->queued + p->data.size() > MAX_QUEUE) c->dead = true;
         else { c->queue.push_back(p); c->queued += p->data.size(); }
     }
     uint64_t un = 1;
@@ -297,7 +275,6 @@ static void enqueue(const Client &c, const std::shared_ptr<Payload> &p) {
 static std::string json_quote(const std::string &s) { return "\"" + json_escape(s) + "\""; }
 
 static std::string build_state_json_locked(const std::string &for_id) {
-    // le salon général est « tenu » par le plus ancien connecté, qui distribue sa clé
     Client doyen;
     std::string users, rooms, tous;
     for (const auto &kv : g_app.clients) {
@@ -322,7 +299,6 @@ static std::string build_state_json_locked(const std::string &for_id) {
 }
 
 static void broadcast_state_all() {
-    // construit et mis en file sous le verrou : les états arrivent dans l'ordre
     std::lock_guard<std::mutex> lk(g_app.state_mtx);
     for (const auto &kv : g_app.clients)
         if (kv.second->authenticated) enqueue(kv.second, std::make_shared<Payload>(build_state_json_locked(kv.first)));
@@ -350,7 +326,6 @@ static std::vector<std::string> arr(JsonObject *o, const char *k) {
     return r;
 }
 
-// nom sans caractères de contrôle ni de mise en forme, coupé proprement en UTF-8
 static std::string clean_name(const std::string &s, int max) {
     std::string r;
     int n = 0;
@@ -380,7 +355,6 @@ static bool member(const RoomInfo &r, const std::string &id) {
     return r.is_general || std::find(r.members.begin(), r.members.end(), id) != r.members.end();
 }
 
-// renvoie false pour couper la connexion
 static bool handle_ws_message(const Client &client, const std::string &msg) {
     std::unique_ptr<JsonParser, void (*)(gpointer)> parser(json_parser_new(), g_object_unref);
     if (!json_parser_load_from_data(parser.get(), msg.c_str(), gssize(msg.size()), nullptr)) return false;
@@ -390,7 +364,7 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
     const std::string type = str(o, "type");
 
     if (type == "join") {
-        if (client->authenticated) return true;  // identité et clé fixées pour la session
+        if (client->authenticated) return true;
         JsonObject *k = obj(o, "pubkey");
         const std::string x = str(k, "x"), y = str(k, "y");
         if (str(k, "kty") != "EC" || str(k, "crv") != "P-256" || !b64url43(x) || !b64url43(y)) return false;
@@ -456,14 +430,9 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
 
     if (type != "room_key" && type != "chat_msg" && type != "rtc_signal" && type != "typing") return true;
 
-    // le message relayé est entièrement reconstruit ; « from » est imposé par le serveur
     const std::string target = str(o, "target_user"), room_id = str(o, "room_id");
     std::string body;
-    if (type == "typing") {
-        JsonNode *tn = json_object_get_member(o, "is_typing");
-        const bool is_t = tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_boolean(tn);
-        body = std::string(",\"is_typing\":") + (is_t ? "true" : "false");
-    } else if (type == "chat_msg") {
+    if (type == "chat_msg") {
         JsonObject *e = obj(o, "env");
         const std::string iv = str(e, "iv"), ct = str(e, "ct");
         if (iv.empty() || ct.empty()) return true;
@@ -473,6 +442,10 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
     } else if (type == "room_key") {
         if (target.empty() || room_id.empty()) return true;
         body = ",\"iv\":" + json_quote(str(o, "iv")) + ",\"key_ct\":" + json_quote(str(o, "key_ct"));
+    } else if (type == "typing") {
+        JsonNode *tn = json_object_get_member(o, "is_typing");
+        const bool is_typing = tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_boolean(tn);
+        body = std::string(",\"is_typing\":") + (is_typing ? "true" : "false");
     } else {
         JsonNode *sig = json_object_get_member(o, "signal");
         if (target.empty() || !sig || !JSON_NODE_HOLDS_OBJECT(sig) || msg.size() > 65536) return true;
@@ -511,7 +484,6 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
     return true;
 }
 
-// --- Session WebSocket : une seule boucle lit et écrit ---
 static void websocket_session(Conn &c) {
     auto s = std::make_shared<ClientSession>();
     s->wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -533,7 +505,7 @@ static void websocket_session(Conn &c) {
         if (!SSL_pending(c.ssl)) poll(p, 2, 1000);
         uint64_t n64;
         if (read(s->wake, &n64, sizeof(n64)) < 0) {}
-        while (ok) {  // envois
+        while (ok) {
             std::shared_ptr<Payload> m;
             {
                 std::lock_guard<std::mutex> lk(s->q_mtx);
@@ -544,7 +516,7 @@ static void websocket_session(Conn &c) {
             }
             ok = c.frame(0x1, m->data);
         }
-        char buf[65536];  // réceptions (1 Mo au plus par tour)
+        char buf[65536];
         for (int tour = 0; ok && tour < 16; tour++) {
             ERR_clear_error();
             int n = SSL_read(c.ssl, buf, sizeof(buf));
@@ -558,12 +530,11 @@ static void websocket_session(Conn &c) {
             ok = e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE;
             break;
         }
-        while (ok && in.size() >= 2) {  // trames complètes
+        while (ok && in.size() >= 2) {
             const uint8_t *d = reinterpret_cast<const uint8_t *>(in.data());
             const int opcode = d[0] & 0x0F;
             uint64_t len = d[1] & 0x7F;
             const size_t ext = len == 126 ? 2 : len == 127 ? 8 : 0;
-            // trames masquées et non fragmentées exigées
             if (!(d[0] & 0x80) || !(d[1] & 0x80)) { ok = false; break; }
             if (in.size() < 6 + ext) break;
             if (ext) {
@@ -582,7 +553,7 @@ static void websocket_session(Conn &c) {
             else if (opcode == 0x9 && body.size() <= 125) ok = c.frame(0xA, body);
             else if (opcode != 0xA) ok = false;
         }
-        g_buffered += in.size() - compte;  // arithmétique modulaire : suit aussi les baisses
+        g_buffered += in.size() - compte;
         compte = in.size();
         const auto now = Clock::now();
         if (now - fenetre > std::chrono::seconds(10)) { fenetre = now; messages = 0; octets = 0; }
@@ -614,7 +585,6 @@ static void websocket_session(Conn &c) {
     }
 }
 
-// --- HTTP ---
 static bool safe_host(const std::string &h) {
     return !h.empty() && h.size() < 254 &&
            std::all_of(h.begin(), h.end(), [](unsigned char c) { return isalnum(c) || strchr(".-:", c); });
@@ -647,7 +617,7 @@ static void respond(Conn &c, const std::string &status, const std::string &type,
 }
 
 static void serve_https(Conn &c) {
-    const auto fin = Clock::now() + std::chrono::seconds(10);  // délai total, poignée de main comprise
+    const auto fin = Clock::now() + std::chrono::seconds(10);
     for (;;) {
         ERR_clear_error();
         int r = SSL_accept(c.ssl);
@@ -670,7 +640,6 @@ static void serve_https(Conn &c) {
     if (method != "GET") return respond(c, "405 Method Not Allowed", "text/plain", "405");
 
     if (strcasecmp(h["upgrade"].c_str(), "websocket") == 0) {
-        // seule la page servie par ce serveur peut ouvrir le tchat
         if (!safe_host(h["host"]) || h["origin"] != "https://" + h["host"] || h["sec-websocket-key"].size() != 24)
             return respond(c, "403 Forbidden", "text/plain", "403");
         const std::string k = h["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -686,7 +655,6 @@ static void serve_https(Conn &c) {
     path = path.substr(0, path.find('?'));
     if (path == "/" || path == "/tchatservice" || path == "/nuke.chat")
         return respond(c, "302 Found", "text/plain", "", "Location: /nuke.chat/\r\n");
-    // liste fermée : aucun autre fichier n'est accessible
     static const std::map<std::string, std::pair<const char *, const char *>> files = {
         {"/nuke.chat/", {"index.html", "text/html; charset=utf-8"}},
         {"/nuke.chat/index.html", {"index.html", "text/html; charset=utf-8"}},
@@ -701,12 +669,33 @@ static void serve_https(Conn &c) {
     respond(c, "200 OK", it->second.second, content.str());
 }
 
-// --- Acceptation des connexions avec quotas ; seul le thread propriétaire libère ses ressources ---
-static void accept_loop(int listen_fd) {
+static void serve_redirect(int fd) {
+    timeval t{5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof(t));
+    const auto fin = Clock::now() + std::chrono::seconds(10);
+    std::string req;
+    char ch;
+    while (req.size() < 8192 && (req.size() < 4 || req.compare(req.size() - 4, 4, "\r\n\r\n") != 0)) {
+        if (recv(fd, &ch, 1, 0) != 1 || Clock::now() > fin) return;
+        req += ch;
+    }
+    std::istringstream stream(req);
+    std::string method, path, version;
+    stream >> method >> path >> version;
+    std::string host = parse_headers(stream)["host"];
+    host = host.substr(0, host.find(':'));
+    if (!safe_host(host)) host = g_app.lan_ip;
+    const std::string r = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + ":" + std::to_string(g_app.https_port)
+                        + "/nuke.chat/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    send(fd, r.data(), r.size(), MSG_NOSIGNAL);
+}
+
+static void accept_loop(int listen_fd, bool tls) {
     while (g_app.running.load()) {
         sockaddr_in a{};
         socklen_t len = sizeof(a);
-        int fd = accept4(listen_fd, reinterpret_cast<sockaddr *>(&a), &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        int fd = accept4(listen_fd, reinterpret_cast<sockaddr *>(&a), &len, SOCK_CLOEXEC | (tls ? SOCK_NONBLOCK : 0));
         if (fd < 0) { if (g_app.running.load()) usleep(100000); continue; }
         char buf[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &a.sin_addr, buf, sizeof(buf));
@@ -718,15 +707,19 @@ static void accept_loop(int listen_fd) {
             g_app.per_ip[ip]++;
         }
         g_app.active++;
-        auto travail = [fd, ip] {
+        auto travail = [fd, ip, tls] {
             try {
-                int un = 1;
-                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &un, sizeof(un));
-                std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), SSL_free);
-                if (ssl && SSL_set_fd(ssl.get(), fd) == 1) {
-                    Conn c{fd, ssl.get()};
-                    serve_https(c);
-                    SSL_shutdown(ssl.get());
+                if (tls) {
+                    int un = 1;
+                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &un, sizeof(un));
+                    std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), SSL_free);
+                    if (ssl && SSL_set_fd(ssl.get(), fd) == 1) {
+                        Conn c{fd, ssl.get()};
+                        serve_https(c);
+                        SSL_shutdown(ssl.get());
+                    }
+                } else {
+                    serve_redirect(fd);
                 }
             } catch (const std::exception &) {}
             {
@@ -747,6 +740,7 @@ static void accept_loop(int listen_fd) {
         }
     }
 }
+
 static int create_bound_listener(const char *ip_str, int port) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) return -1;
@@ -780,10 +774,6 @@ static bool start_server() {
         return false;
     }
 
-    if (!dyn_ssl().init()) {
-        log_console("[ERREUR TLS] Bibliothèque OpenSSL (libssl.so.4 / libssl.so.3) introuvable sur le système.");
-        return false;
-    }
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) {
         log_console("[ERREUR TLS] Impossible d'initialiser SSL_CTX.");
@@ -798,40 +788,35 @@ static bool start_server() {
     }
     g_app.ssl_ctx = ctx;
 
-    int initial_port = g_app.https_port;
-    int chosen_port = -1;
-    int lo_fd = -1;
-    int lan_fd = -1;
-
-    for (int p = initial_port; p < 65536; ++p) {
-        int test_lo = create_bound_listener("127.0.0.1", p);
-        if (test_lo < 0) continue;
-
-        int test_lan = -1;
-        if (g_app.lan_ip != "127.0.0.1") {
-            test_lan = create_bound_listener(g_app.lan_ip.c_str(), p);
-            if (test_lan < 0) {
-                close(test_lo);
-                continue;
-            }
-        }
-        lo_fd = test_lo;
-        lan_fd = test_lan;
-        chosen_port = p;
-        break;
-    }
-
-    if (chosen_port < 0) {
-        log_console("[ERREUR] Aucun port disponible trouvé à partir du port " + std::to_string(initial_port) + ".");
+    int h_fd = create_bound_listener("0.0.0.0", g_app.http_port);
+    if (h_fd < 0) {
+        log_console("[ERREUR] Impossible d'écouter sur le port HTTP " + std::to_string(g_app.http_port) + ".");
         SSL_CTX_free(ctx);
         g_app.ssl_ctx = nullptr;
         return false;
     }
 
-    if (chosen_port != initial_port) {
-        log_console("[INFO] Le port " + std::to_string(initial_port) + " est déjà utilisé. Bascule sur le port libre : " + std::to_string(chosen_port));
+    int lo_fd = create_bound_listener("127.0.0.1", g_app.https_port);
+    if (lo_fd < 0) {
+        log_console("[ERREUR] Impossible d'écouter sur 127.0.0.1:" + std::to_string(g_app.https_port) + ".");
+        close(h_fd);
+        SSL_CTX_free(ctx);
+        g_app.ssl_ctx = nullptr;
+        return false;
     }
-    g_app.https_port = chosen_port;
+
+    int lan_fd = -1;
+    if (g_app.lan_ip != "127.0.0.1") {
+        lan_fd = create_bound_listener(g_app.lan_ip.c_str(), g_app.https_port);
+        if (lan_fd < 0) {
+            log_console("[ERREUR] Impossible d'écouter sur " + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + ".");
+            close(lo_fd);
+            close(h_fd);
+            SSL_CTX_free(ctx);
+            g_app.ssl_ctx = nullptr;
+            return false;
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lk(g_app.state_mtx);
@@ -845,15 +830,18 @@ static bool start_server() {
         g_app.rooms["general"] = std::move(gen);
     }
 
+    g_app.http_fd = h_fd;
     g_app.https_fd_lo = lo_fd;
     g_app.https_fd_lan = lan_fd;
     g_app.running.store(true);
 
-    g_app.https_lo_thread = std::thread(accept_loop, lo_fd);
+    g_app.http_thread = std::thread(accept_loop, h_fd, false);
+    g_app.https_lo_thread = std::thread(accept_loop, lo_fd, true);
     if (lan_fd >= 0) {
-        g_app.https_lan_thread = std::thread(accept_loop, lan_fd);
+        g_app.https_lan_thread = std::thread(accept_loop, lan_fd, true);
     }
 
+    log_console("Redirection HTTP :" + std::to_string(g_app.http_port) + " -> HTTPS :" + std::to_string(g_app.https_port) + " active");
     log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/nuke.chat/");
     if (lan_fd >= 0) {
         log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
@@ -872,14 +860,15 @@ static void stop_server() {
             fd = -1;
         }
     };
+    close_sock(g_app.http_fd);
     close_sock(g_app.https_fd_lo);
     close_sock(g_app.https_fd_lan);
 
+    if (g_app.http_thread.joinable()) g_app.http_thread.join();
     if (g_app.https_lo_thread.joinable()) g_app.https_lo_thread.join();
     if (g_app.https_lan_thread.joinable()) g_app.https_lan_thread.join();
 
     {
-        // on débloque les connexions ; chaque thread libère ensuite les siennes
         std::lock_guard<std::mutex> lk(g_app.conn_mtx);
         for (int fd : g_app.conn_fds) shutdown(fd, SHUT_RDWR);
     }
@@ -896,7 +885,6 @@ static void stop_server() {
     }
     log_console("Serveur arrêté.");
 }
-
 
 static void install_gtk_icon_and_desktop(bool write_desktop_file) {
     const char *data_dir = g_get_user_data_dir();
@@ -943,7 +931,7 @@ static void install_gtk_icon_and_desktop(bool write_desktop_file) {
             "Version=1.0\n"
             "Type=Application\n"
             "Name=Nuke.Chat Server (GTK)\n"
-            "Comment=Serveur Web LAN HTTPS — Nuke.Chat\n"
+            "Comment=Nuke Chat v1.0 - ..::Crius::..\n"
             "Exec=" + exe_path + "\n"
             "Path=" + g_app.base_dir + "\n"
             "Icon=fr.local.nuke_chat_gtk\n"
@@ -957,25 +945,30 @@ static void install_gtk_icon_and_desktop(bool write_desktop_file) {
     }
 }
 
+static void open_url_in_browser(const std::string &url) {
+    // 1. Repli xdg-open / gio open fiable même sans portail D-Bus actif
+    const gchar *argv_xdg[] = {"xdg-open", url.c_str(), nullptr};
+    if (g_spawn_async(nullptr, const_cast<gchar **>(argv_xdg), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr)) {
+        return;
+    }
+    const gchar *argv_gio[] = {"gio", "open", url.c_str(), nullptr};
+    if (g_spawn_async(nullptr, const_cast<gchar **>(argv_gio), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr)) {
+        return;
+    }
+    // 2. Fallback GTK4
+    GtkUriLauncher *launcher = gtk_uri_launcher_new(url.c_str());
+    gtk_uri_launcher_launch(launcher, GTK_WINDOW(g_gtk_window), nullptr, nullptr, nullptr);
+    g_object_unref(launcher);
+}
+
 static void on_shortcut_clicked(GtkButton *, gpointer) {
     install_gtk_icon_and_desktop(true);
     log_console("[SHORTCUT] Raccourci .desktop créé/mis à jour (~/.local/share/applications/fr.local.nuke_chat_gtk.desktop)");
 }
 
-static void update_gtk_url_button() {
-    if (!g_gtk_url_label) return;
-    std::string lan_url = "https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/";
-    gtk_button_set_label(GTK_BUTTON(g_gtk_url_label), lan_url.c_str());
-    if (GtkWidget *child = gtk_button_get_child(GTK_BUTTON(g_gtk_url_label)); GTK_IS_LABEL(child)) {
-        std::string markup = "<span foreground=\"#3b82f6\" underline=\"single\">" + lan_url + "</span>";
-        gtk_label_set_markup(GTK_LABEL(child), markup.c_str());
-    }
-}
-
 static void on_toggle_clicked(GtkButton *, gpointer) {
     if (!g_app.running.load()) {
         if (start_server()) {
-            update_gtk_url_button();
             gtk_button_set_label(GTK_BUTTON(g_gtk_toggle_btn), "Arrêter");
             gtk_label_set_markup(GTK_LABEL(g_gtk_status_label),
                                  "<span foreground=\"#2ea043\" weight=\"bold\">● Serveur en ligne</span>");
@@ -989,7 +982,6 @@ static void on_toggle_clicked(GtkButton *, gpointer) {
 }
 
 static void on_activate(GtkApplication *app, gpointer) {
-    ensure_portable_web_files();
     install_gtk_icon_and_desktop(false);
 
     GtkIconTheme *theme = gtk_icon_theme_get_for_display(gdk_display_get_default());
@@ -999,7 +991,7 @@ static void on_activate(GtkApplication *app, gpointer) {
     gtk_window_set_default_icon_name("fr.local.nuke_chat_gtk");
 
     g_gtk_window = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(g_gtk_window), "Serveur Web LAN HTTPS — Nuke.Chat");
+    gtk_window_set_title(GTK_WINDOW(g_gtk_window), "Nuke Chat v1.0 - ..::Crius::..");
     gtk_window_set_icon_name(GTK_WINDOW(g_gtk_window), "fr.local.nuke_chat_gtk");
     gtk_window_set_default_size(GTK_WINDOW(g_gtk_window), 700, 430);
 
@@ -1012,7 +1004,6 @@ static void on_activate(GtkApplication *app, gpointer) {
 
     GtkWidget *top_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 
-    // Icône officielle affichée en haut à gauche de la fenêtre
     GdkTexture *logo_tex = gdk_texture_new_from_resource("/fr/local/nuke_chat_gtk/icon.png");
     GtkWidget *logo_img = gtk_image_new_from_paintable(GDK_PAINTABLE(logo_tex));
     gtk_image_set_pixel_size(GTK_IMAGE(logo_img), 32);
@@ -1035,29 +1026,32 @@ static void on_activate(GtkApplication *app, gpointer) {
 
     g_app.lan_ip = detect_lan_ip();
     std::string lan_url = "https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/";
-    g_gtk_url_label = gtk_button_new_with_label(lan_url.c_str());
+    g_gtk_url_label = gtk_button_new();
     gtk_button_set_has_frame(GTK_BUTTON(g_gtk_url_label), FALSE);
     gtk_widget_set_cursor_from_name(g_gtk_url_label, "pointer");
     gtk_widget_set_tooltip_text(g_gtk_url_label, "Cliquer pour copier l'URL dans le presse-papiers et l'ouvrir dans le navigateur");
     gtk_widget_set_hexpand(g_gtk_url_label, TRUE);
     gtk_widget_set_halign(g_gtk_url_label, GTK_ALIGN_END);
-    if (GtkWidget *child = gtk_button_get_child(GTK_BUTTON(g_gtk_url_label)); GTK_IS_LABEL(child)) {
-        std::string markup = "<span foreground=\"#3b82f6\" underline=\"single\">" + lan_url + "</span>";
-        gtk_label_set_markup(GTK_LABEL(child), markup.c_str());
-    }
-    g_signal_connect(g_gtk_url_label, "clicked", G_CALLBACK(+[](GtkButton *btn, gpointer) {
-        const char *url = gtk_button_get_label(btn);
-        if (!url || !*url) return;
+
+    GtkWidget *url_lbl_widget = gtk_label_new(nullptr);
+    std::string markup = "<span foreground=\"#3b82f6\" underline=\"single\">" + lan_url + "</span>";
+    gtk_label_set_markup(GTK_LABEL(url_lbl_widget), markup.c_str());
+    gtk_button_set_child(GTK_BUTTON(g_gtk_url_label), url_lbl_widget);
+
+    auto *url_copy = new std::string(lan_url);
+    g_signal_connect_data(g_gtk_url_label, "clicked", G_CALLBACK(+[](GtkButton *, gpointer data) {
+        const auto *url = static_cast<const std::string *>(data);
+        if (!url || url->empty()) return;
         if (GdkDisplay *display = gdk_display_get_default()) {
             if (GdkClipboard *cb = gdk_display_get_clipboard(display)) {
-                gdk_clipboard_set_text(cb, url);
+                gdk_clipboard_set_text(cb, url->c_str());
             }
         }
-        log_console(std::string("[URL] Copiée dans le presse-papiers et ouverte : ") + url);
-        GtkUriLauncher *launcher = gtk_uri_launcher_new(url);
-        gtk_uri_launcher_launch(launcher, GTK_WINDOW(g_gtk_window), nullptr, nullptr, nullptr);
-        g_object_unref(launcher);
-    }), nullptr);
+        log_console("[URL] Copiée dans le presse-papiers et ouverte : " + *url);
+        open_url_in_browser(*url);
+    }), url_copy, +[](gpointer data, GClosure *) {
+        delete static_cast<std::string *>(data);
+    }, GConnectFlags(0));
 
     gtk_box_append(GTK_BOX(top_bar), g_gtk_toggle_btn);
     gtk_box_append(GTK_BOX(top_bar), g_gtk_status_label);
@@ -1083,11 +1077,17 @@ int main(int argc, char *argv[]) {
     g_app.key_file  = g_app.base_dir + "/certs/key.pem";
     signal(SIGPIPE, SIG_IGN);
 
+    // Écrase systématiquement le dossier nuke.chat et extrait les fichiers web à jour dès le lancement
+    ensure_portable_web_files();
+
     if (argc > 1) {
         int p_https = std::atoi(argv[1]);
         if (p_https > 0 && p_https < 65536) g_app.https_port = p_https;
     }
-
+    if (argc > 2) {
+        int p_http = std::atoi(argv[2]);
+        if (p_http > 0 && p_http < 65536) g_app.http_port = p_http;
+    }
 
     GtkApplication *app = gtk_application_new("fr.local.nuke_chat_gtk", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), nullptr);
