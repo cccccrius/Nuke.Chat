@@ -40,6 +40,7 @@
   const usersCount = $("users-count");
   const roomsList = $("rooms-list");
   const activeTitle = $("active-title");
+  const peerFpBadge = $("peer-fp-badge");
   const activeSubtitle = $("active-subtitle");
   const messagesBox = $("messages-box");
   const typingIndicator = $("typing-indicator");
@@ -54,7 +55,7 @@
   const leaveRoomBtn = $("leave-room-btn");
   const quitBtn = $("quit-btn");
   const fingerprintBtn = $("fingerprint-btn");
-  const aboutBtn = $("about-btn");
+  const appLogo = $("app-logo");
   const themeToggleBtn = $("theme-toggle-btn");
   const faviconLink = $("favicon-link");
 
@@ -66,6 +67,8 @@
   const modalConfirmBtn = $("modal-confirm-btn");
 
   const fpModal = $("fp-modal");
+  const fpModalTitle = $("fp-modal-title");
+  const fpModalHint = $("fp-modal-hint");
   const fpValue = $("fp-value");
   const fpCloseBtn = $("fp-close-btn");
 
@@ -882,6 +885,20 @@
     }
   }
 
+  // --- Affichage du code de sécurité (personnel ou d'un utilisateur) ---
+  async function showFingerprintModal(jwk, userName = null) {
+    if (!jwk) return;
+    if (userName) {
+      if (fpModalTitle) fpModalTitle.textContent = `Code de sécurité de ${userName} (SHA-256)`;
+      if (fpModalHint) fpModalHint.textContent = `Vérifiez que ce code correspond à celui affiché chez ${userName} pour garantir l'absence d'interception :`;
+    } else {
+      if (fpModalTitle) fpModalTitle.textContent = "Votre empreinte publique (SHA-256)";
+      if (fpModalHint) fpModalHint.textContent = "Comparez ce code avec votre interlocuteur pour garantir l'absence d'interception :";
+    }
+    fpValue.textContent = await computePublicFingerprint(jwk);
+    fpModal.classList.remove("hidden");
+  }
+
   // --- Rendu UI ---
   function selectConversation(convId) {
     state.activeConv = convId;
@@ -893,9 +910,14 @@
     renderTyping();
   }
 
-  function updateHeader() {
+  async function updateHeader() {
     inviteBtn.classList.add("hidden");
     leaveRoomBtn.classList.add("hidden");
+    if (peerFpBadge) {
+      peerFpBadge.classList.add("hidden");
+      peerFpBadge.textContent = "";
+      peerFpBadge.onclick = null;
+    }
 
     if (state.activeConv.startsWith("room:")) {
       const rid = state.activeConv.slice(5);
@@ -918,6 +940,15 @@
       activeSubtitle.textContent = peer && peer.ready
         ? "Canal direct WebRTC P2P + E2EE"
         : "Relais chiffré E2EE";
+
+      if (u && u.pubkey && peerFpBadge) {
+        const fp = await computePublicFingerprint(u.pubkey);
+        if (state.activeConv === `dm:${uid}`) {
+          peerFpBadge.textContent = `🔑 ${fp}`;
+          peerFpBadge.onclick = () => showFingerprintModal(u.pubkey, u.name);
+          peerFpBadge.classList.remove("hidden");
+        }
+      }
     }
   }
 
@@ -933,8 +964,14 @@
       li.className = "item-row" + (state.activeConv === convId ? " active" : "");
 
       const nameSpan = document.createElement("span");
-      nameSpan.className = "item-name";
+      nameSpan.className = "item-name user-name-link";
       nameSpan.textContent = u.name;
+      nameSpan.title = `Cliquer pour voir le code de sécurité de ${u.name}`;
+      nameSpan.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectConversation(convId);
+        showFingerprintModal(u.pubkey, u.name);
+      });
       li.appendChild(nameSpan);
 
       const rightBox = document.createElement("span");
@@ -1195,15 +1232,13 @@
 
   // --- Empreinte & Destruction complète (Quitter) ---
   fingerprintBtn.addEventListener("click", async () => {
-    if (!state.publicJwk) return;
-    fpValue.textContent = await computePublicFingerprint(state.publicJwk);
-    fpModal.classList.remove("hidden");
+    await showFingerprintModal(state.publicJwk, null);
   });
   fpCloseBtn.addEventListener("click", () => fpModal.classList.add("hidden"));
 
-  // --- Modale À propos ---
-  if (aboutBtn) {
-    aboutBtn.addEventListener("click", () => aboutModal?.classList.remove("hidden"));
+  // --- Modale À propos (au clic sur le logo) ---
+  if (appLogo) {
+    appLogo.addEventListener("click", () => aboutModal?.classList.remove("hidden"));
   }
   if (aboutCloseBtn) {
     aboutCloseBtn.addEventListener("click", () => aboutModal?.classList.add("hidden"));
