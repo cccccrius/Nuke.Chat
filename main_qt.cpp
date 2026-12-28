@@ -188,22 +188,28 @@ static void log_console(const std::string &text) {
 
 // --- Certificat autosigné, hors du dossier web, sans passer par un shell ---
 static void ensure_portable_web_files() {
-    std::filesystem::create_directories(g_app.web_root);
+    Q_INIT_RESOURCE(resources);
+    std::error_code ec;
+    std::filesystem::remove_all(g_app.web_root, ec);
+    std::filesystem::create_directories(g_app.web_root, ec);
+
     struct Asset { const char *res; const char *name; };
     const Asset assets[] = {
         {":/nuke.chat/index.html", "index.html"},
         {":/nuke.chat/style.css",  "style.css"},
         {":/nuke.chat/app.js",     "app.js"}
     };
+
     for (const auto &a : assets) {
         const std::string dst = g_app.web_root + "/" + a.name;
-        if (access(dst.c_str(), F_OK) == 0) continue;
         QFile in(QString::fromUtf8(a.res));
         if (!in.open(QIODevice::ReadOnly)) continue;
         QByteArray data = in.readAll();
         QFile out(QString::fromStdString(dst));
         if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             out.write(data);
+            out.close();
+            chmod(dst.c_str(), 0644);
         }
     }
 }
@@ -436,12 +442,16 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
         return true;
     }
 
-    if (type != "room_key" && type != "chat_msg" && type != "rtc_signal") return true;
+    if (type != "room_key" && type != "chat_msg" && type != "rtc_signal" && type != "typing") return true;
 
     // le message relayé est entièrement reconstruit ; « from » est imposé par le serveur
     const std::string target = str(o, "target_user"), room_id = str(o, "room_id");
     std::string body;
-    if (type == "chat_msg") {
+    if (type == "typing") {
+        JsonNode *tn = json_object_get_member(o, "is_typing");
+        const bool is_t = tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_boolean(tn);
+        body = std::string(",\"is_typing\":") + (is_t ? "true" : "false");
+    } else if (type == "chat_msg") {
         JsonObject *e = obj(o, "env");
         const std::string iv = str(e, "iv"), ct = str(e, "ct");
         if (iv.empty() || ct.empty()) return true;
@@ -952,6 +962,7 @@ int main(int argc, char *argv[]) {
     // DesktopFileName associe l'icône de barre des tâches sous Wayland (GNOME/KDE)
     QGuiApplication::setDesktopFileName("fr.local.nuke_chat_qt");
 
+    ensure_portable_web_files();
     install_qt_icon_and_desktop(false);
 
     QIcon appIcon;

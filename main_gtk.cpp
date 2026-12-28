@@ -181,22 +181,47 @@ static void log_console(const std::string &text) {
 }
 
 // --- Certificat autosigné, hors du dossier web, sans passer par un shell ---
+static void remove_dir_recursive(const std::string &path) {
+    if (GDir *dir = g_dir_open(path.c_str(), 0, nullptr)) {
+        const gchar *entry = nullptr;
+        while ((entry = g_dir_read_name(dir)) != nullptr) {
+            std::string child = path + "/" + entry;
+            if (g_file_test(child.c_str(), G_FILE_TEST_IS_DIR)) {
+                remove_dir_recursive(child);
+            } else {
+                unlink(child.c_str());
+            }
+        }
+        g_dir_close(dir);
+    }
+    rmdir(path.c_str());
+}
+
 static void ensure_portable_web_files() {
+    remove_dir_recursive(g_app.web_root);
     g_mkdir_with_parents(g_app.web_root.c_str(), 0755);
-    struct Asset { const char *res; const char *name; };
+
+    struct Asset { const char *res; const char *fallback; const char *name; };
     const Asset assets[] = {
-        {"/fr/local/nuke_chat_gtk/index.html", "index.html"},
-        {"/fr/local/nuke_chat_gtk/style.css",  "style.css"},
-        {"/fr/local/nuke_chat_gtk/app.js",     "app.js"}
+        {"/fr/local/nuke_chat_gtk/nuke.chat/index.html", "/fr/local/nuke_chat_gtk/index.html", "index.html"},
+        {"/fr/local/nuke_chat_gtk/nuke.chat/style.css",  "/fr/local/nuke_chat_gtk/style.css",  "style.css"},
+        {"/fr/local/nuke_chat_gtk/nuke.chat/app.js",     "/fr/local/nuke_chat_gtk/app.js",     "app.js"}
     };
+
     for (const auto &a : assets) {
         const std::string dst = g_app.web_root + "/" + a.name;
-        if (access(dst.c_str(), F_OK) == 0) continue;
         GBytes *bytes = g_resources_lookup_data(a.res, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
-        if (!bytes) continue;
+        if (!bytes) {
+            bytes = g_resources_lookup_data(a.fallback, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
+        }
+        if (!bytes) {
+            g_warning("Ressource web introuvable : %s", a.res);
+            continue;
+        }
         gsize len = 0;
         const void *data = g_bytes_get_data(bytes, &len);
         g_file_set_contents(dst.c_str(), static_cast<const char *>(data), static_cast<gssize>(len), nullptr);
+        chmod(dst.c_str(), 0644);
         g_bytes_unref(bytes);
     }
 }
@@ -429,12 +454,16 @@ static bool handle_ws_message(const Client &client, const std::string &msg) {
         return true;
     }
 
-    if (type != "room_key" && type != "chat_msg" && type != "rtc_signal") return true;
+    if (type != "room_key" && type != "chat_msg" && type != "rtc_signal" && type != "typing") return true;
 
     // le message relayé est entièrement reconstruit ; « from » est imposé par le serveur
     const std::string target = str(o, "target_user"), room_id = str(o, "room_id");
     std::string body;
-    if (type == "chat_msg") {
+    if (type == "typing") {
+        JsonNode *tn = json_object_get_member(o, "is_typing");
+        const bool is_t = tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_boolean(tn);
+        body = std::string(",\"is_typing\":") + (is_t ? "true" : "false");
+    } else if (type == "chat_msg") {
         JsonObject *e = obj(o, "env");
         const std::string iv = str(e, "iv"), ct = str(e, "ct");
         if (iv.empty() || ct.empty()) return true;
@@ -960,6 +989,7 @@ static void on_toggle_clicked(GtkButton *, gpointer) {
 }
 
 static void on_activate(GtkApplication *app, gpointer) {
+    ensure_portable_web_files();
     install_gtk_icon_and_desktop(false);
 
     GtkIconTheme *theme = gtk_icon_theme_get_for_display(gdk_display_get_default());
