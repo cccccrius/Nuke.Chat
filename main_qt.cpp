@@ -72,11 +72,11 @@ struct RoomInfo {
 struct ServerApp {
     std::string base_dir, web_root, cert_file, key_file;
     std::string lan_ip = "127.0.0.1";
-    int http_port = 8080, https_port = 8443;
+    int https_port = 8443;
     std::atomic<bool> running{false};
-    int http_fd = -1, https_fd_lan = -1, https_fd_lo = -1;
+    int https_fd = -1;
     SSL_CTX *ssl_ctx = nullptr;
-    std::thread http_thread, https_lan_thread, https_lo_thread;
+    std::thread https_thread;
     std::mutex state_mtx;
     std::map<std::string, Client> clients;
     std::map<std::string, RoomInfo> rooms;
@@ -177,6 +177,15 @@ static std::string detect_lan_ip() {
 #include <QWidget>
 
 static QTextEdit *g_qt_console = nullptr;
+static QPushButton *g_qt_url_btn = nullptr;
+
+static void update_ui_url() {
+    if (!g_qt_url_btn) return;
+    QString qurl = QString::fromStdString("https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
+    QMetaObject::invokeMethod(g_qt_url_btn, [qurl]() {
+        if (g_qt_url_btn) g_qt_url_btn->setText(qurl);
+    }, Qt::QueuedConnection);
+}
 
 static void log_console(const std::string &text) {
     if (!g_qt_console) return;
@@ -675,33 +684,11 @@ static void serve_https(Conn &c) {
     respond(c, "200 OK", it->second.second, content.str());
 }
 
-static void serve_redirect(int fd) {
-    timeval t{5, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof(t));
-    const auto fin = Clock::now() + std::chrono::seconds(10);
-    std::string req;
-    char ch;
-    while (req.size() < 8192 && (req.size() < 4 || req.compare(req.size() - 4, 4, "\r\n\r\n") != 0)) {
-        if (recv(fd, &ch, 1, 0) != 1 || Clock::now() > fin) return;
-        req += ch;
-    }
-    std::istringstream stream(req);
-    std::string method, path, version;
-    stream >> method >> path >> version;
-    std::string host = parse_headers(stream)["host"];
-    host = host.substr(0, host.find(':'));
-    if (!safe_host(host)) host = g_app.lan_ip;
-    const std::string r = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + ":" + std::to_string(g_app.https_port)
-                        + "/nuke.chat/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    send(fd, r.data(), r.size(), MSG_NOSIGNAL);
-}
-
-static void accept_loop(int listen_fd, bool tls) {
+static void accept_loop(int listen_fd) {
     while (g_app.running.load()) {
         sockaddr_in a{};
         socklen_t len = sizeof(a);
-        int fd = accept4(listen_fd, reinterpret_cast<sockaddr *>(&a), &len, SOCK_CLOEXEC | (tls ? SOCK_NONBLOCK : 0));
+        int fd = accept4(listen_fd, reinterpret_cast<sockaddr *>(&a), &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd < 0) { if (g_app.running.load()) usleep(100000); continue; }
         char buf[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &a.sin_addr, buf, sizeof(buf));
@@ -713,19 +700,15 @@ static void accept_loop(int listen_fd, bool tls) {
             g_app.per_ip[ip]++;
         }
         g_app.active++;
-        auto travail = [fd, ip, tls] {
+        auto travail = [fd, ip] {
             try {
-                if (tls) {
-                    int un = 1;
-                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &un, sizeof(un));
-                    std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), [](SSL *p) { if (p) SSL_free(p); });
-                    if (ssl && SSL_set_fd(ssl.get(), fd) == 1) {
-                        Conn c{fd, ssl.get()};
-                        serve_https(c);
-                        SSL_shutdown(ssl.get());
-                    }
-                } else {
-                    serve_redirect(fd);
+                int un = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &un, sizeof(un));
+                std::unique_ptr<SSL, void (*)(SSL *)> ssl(SSL_new(g_app.ssl_ctx), [](SSL *p) { if (p) SSL_free(p); });
+                if (ssl && SSL_set_fd(ssl.get(), fd) == 1) {
+                    Conn c{fd, ssl.get()};
+                    serve_https(c);
+                    SSL_shutdown(ssl.get());
                 }
             } catch (const std::exception &) {}
             {
@@ -747,7 +730,7 @@ static void accept_loop(int listen_fd, bool tls) {
     }
 }
 
-static int create_bound_listener(const char *ip_str, int port) {
+static int create_bound_listener_any(int preferred_port, int &actual_port) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) return -1;
     int opt = 1;
@@ -755,22 +738,34 @@ static int create_bound_listener(const char *ip_str, int port) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (inet_pton(AF_INET, ip_str, &addr.sin_addr) <= 0) {
-        close(sfd);
-        return -1;
-    }
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(preferred_port));
 
     if (bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
-        close(sfd);
-        return -1;
+        // Port demandé indisponible : on demande au noyau un port libre (port 0)
+        addr.sin_port = htons(0);
+        if (bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+            close(sfd);
+            return -1;
+        }
     }
+
+    sockaddr_in bound{};
+    socklen_t len = sizeof(bound);
+    if (getsockname(sfd, reinterpret_cast<sockaddr *>(&bound), &len) == 0) {
+        actual_port = ntohs(bound.sin_port);
+    } else {
+        actual_port = preferred_port;
+    }
+
     if (listen(sfd, 64) < 0) {
         close(sfd);
         return -1;
     }
     return sfd;
 }
+
+static void update_ui_url();
 
 static bool start_server() {
     if (g_app.running.load()) return true;
@@ -800,34 +795,20 @@ static bool start_server() {
     }
     g_app.ssl_ctx = ctx;
 
-    int h_fd = create_bound_listener("0.0.0.0", g_app.http_port);
-    if (h_fd < 0) {
-        log_console("[ERREUR] Impossible d'écouter sur le port HTTP " + std::to_string(g_app.http_port) + ".");
+    int requested_port = g_app.https_port;
+    int actual_port = requested_port;
+    int s_fd = create_bound_listener_any(requested_port, actual_port);
+    if (s_fd < 0) {
+        log_console("[ERREUR] Impossible d'ouvrir un socket d'écoute HTTPS.");
         SSL_CTX_free(ctx);
         g_app.ssl_ctx = nullptr;
         return false;
     }
+    g_app.https_port = actual_port;
+    update_ui_url();
 
-    int lo_fd = create_bound_listener("127.0.0.1", g_app.https_port);
-    if (lo_fd < 0) {
-        log_console("[ERREUR] Impossible d'écouter sur 127.0.0.1:" + std::to_string(g_app.https_port) + ".");
-        close(h_fd);
-        SSL_CTX_free(ctx);
-        g_app.ssl_ctx = nullptr;
-        return false;
-    }
-
-    int lan_fd = -1;
-    if (g_app.lan_ip != "127.0.0.1") {
-        lan_fd = create_bound_listener(g_app.lan_ip.c_str(), g_app.https_port);
-        if (lan_fd < 0) {
-            log_console("[ERREUR] Impossible d'écouter sur " + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + ".");
-            close(lo_fd);
-            close(h_fd);
-            SSL_CTX_free(ctx);
-            g_app.ssl_ctx = nullptr;
-            return false;
-        }
+    if (actual_port != requested_port) {
+        log_console("[INFO] Port " + std::to_string(requested_port) + " occupé, bascule sur le port libre " + std::to_string(actual_port) + ".");
     }
 
     {
@@ -842,20 +823,12 @@ static bool start_server() {
         g_app.rooms["general"] = std::move(gen);
     }
 
-    g_app.http_fd = h_fd;
-    g_app.https_fd_lo = lo_fd;
-    g_app.https_fd_lan = lan_fd;
+    g_app.https_fd = s_fd;
     g_app.running.store(true);
+    g_app.https_thread = std::thread(accept_loop, s_fd);
 
-    g_app.http_thread = std::thread(accept_loop, h_fd, false);
-    g_app.https_lo_thread = std::thread(accept_loop, lo_fd, true);
-    if (lan_fd >= 0) {
-        g_app.https_lan_thread = std::thread(accept_loop, lan_fd, true);
-    }
-
-    log_console("Redirection HTTP :" + std::to_string(g_app.http_port) + " -> HTTPS :" + std::to_string(g_app.https_port) + " active");
     log_console("HTTPS actif sur https://127.0.0.1:" + std::to_string(g_app.https_port) + "/nuke.chat/");
-    if (lan_fd >= 0) {
+    if (g_app.lan_ip != "127.0.0.1") {
         log_console("HTTPS actif sur https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
     }
     return true;
@@ -865,20 +838,13 @@ static void stop_server() {
     if (!g_app.running.load()) return;
     g_app.running.store(false);
 
-    auto close_sock = [](int &fd) {
-        if (fd >= 0) {
-            shutdown(fd, SHUT_RDWR);
-            close(fd);
-            fd = -1;
-        }
-    };
-    close_sock(g_app.http_fd);
-    close_sock(g_app.https_fd_lo);
-    close_sock(g_app.https_fd_lan);
+    if (g_app.https_fd >= 0) {
+        shutdown(g_app.https_fd, SHUT_RDWR);
+        close(g_app.https_fd);
+        g_app.https_fd = -1;
+    }
 
-    if (g_app.http_thread.joinable()) g_app.http_thread.join();
-    if (g_app.https_lo_thread.joinable()) g_app.https_lo_thread.join();
-    if (g_app.https_lan_thread.joinable()) g_app.https_lan_thread.join();
+    if (g_app.https_thread.joinable()) g_app.https_thread.join();
 
     {
         std::lock_guard<std::mutex> lk(g_app.conn_mtx);
@@ -969,10 +935,6 @@ int main(int argc, char *argv[]) {
         int p_https = std::atoi(argv[1]);
         if (p_https > 0 && p_https < 65536) g_app.https_port = p_https;
     }
-    if (argc > 2) {
-        int p_http = std::atoi(argv[2]);
-        if (p_http > 0 && p_http < 65536) g_app.http_port = p_http;
-    }
 
     QApplication app(argc, argv);
     app.setApplicationName("nuke_chat_qt");
@@ -1020,24 +982,26 @@ int main(int argc, char *argv[]) {
 
     g_app.lan_ip = detect_lan_ip();
     QString lanUrl = QString::fromStdString("https://" + g_app.lan_ip + ":" + std::to_string(g_app.https_port) + "/nuke.chat/");
-    auto *urlBtn = new QPushButton(lanUrl, central);
-    urlBtn->setFlat(true);
-    urlBtn->setCursor(Qt::PointingHandCursor);
-    urlBtn->setToolTip("Cliquer pour copier l'URL dans le presse-papiers et l'ouvrir dans le navigateur");
-    urlBtn->setStyleSheet(
+    g_qt_url_btn = new QPushButton(lanUrl, central);
+    g_qt_url_btn->setFlat(true);
+    g_qt_url_btn->setCursor(Qt::PointingHandCursor);
+    g_qt_url_btn->setToolTip("Cliquer pour copier l'URL dans le presse-papiers et l'ouvrir dans le navigateur");
+    g_qt_url_btn->setStyleSheet(
         "QPushButton { color: #3b82f6; text-decoration: underline; border: none; background: transparent; text-align: right; padding: 4px; }"
         "QPushButton:hover { color: #60a5fa; }"
     );
-    QObject::connect(urlBtn, &QPushButton::clicked, [lanUrl]() {
+    QObject::connect(g_qt_url_btn, &QPushButton::clicked, []() {
+        QString currentUrl = g_qt_url_btn ? g_qt_url_btn->text() : QString();
+        if (currentUrl.isEmpty()) return;
         if (QClipboard *cb = QGuiApplication::clipboard()) {
-            cb->setText(lanUrl);
+            cb->setText(currentUrl);
         }
-        log_console("[URL] Copiée dans le presse-papiers et ouverte : " + lanUrl.toStdString());
-        if (!QDesktopServices::openUrl(QUrl(lanUrl))) {
-            QProcess::startDetached("xdg-open", {lanUrl});
+        log_console("[URL] Copiée dans le presse-papiers et ouverte : " + currentUrl.toStdString());
+        if (!QDesktopServices::openUrl(QUrl(currentUrl))) {
+            QProcess::startDetached("xdg-open", {currentUrl});
         }
     });
-    topBar->addWidget(urlBtn, 1, Qt::AlignRight | Qt::AlignVCenter);
+    topBar->addWidget(g_qt_url_btn, 1, Qt::AlignRight | Qt::AlignVCenter);
 
     root->addLayout(topBar);
 
@@ -1072,5 +1036,6 @@ int main(int argc, char *argv[]) {
     int ret = app.exec();
     stop_server();
     g_qt_console = nullptr;
+    g_qt_url_btn = nullptr;
     return ret;
 }
